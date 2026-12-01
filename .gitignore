@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+cloudflare.json
+*.sqlite*
+*.db
+*.lock
+__pycache__/
+.venv/
+.DS_Store
+credentials*.json

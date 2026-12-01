@@ -1,0 +1,1775 @@
+{
+  "name": "AI Lead Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "telegram-leads",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "id": "a568abe8-f228-4eea-8e42-4ed472aecaf5",
+      "name": "Webhook"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ ({\n  model: \"openrouter/free\",\n  messages: [\n    {\n      role: \"system\",\n      content: [\n        \"Ты менеджер по приему заявок.\",\n        \"Анализируй новое сообщение с учетом предыдущего диалога.\",\n        \"Объединяй новые данные с ранее полученными.\",\n        \"Не удаляй известные данные без причины.\",\n        \"Не выдумывай информацию.\",\n        \"Если клиент уточняет ранее начатую заявку, is_lead = true.\",\n        \"Если сообщение не относится к заявке, is_lead = false.\",\n        \"Верни только JSON с полями:\",\n        \"is_lead, name, phone, service, budget, deadline, summary, question.\",\n        \"Бюджет указывай числом в рублях, если валюта известна и это рубли.\",\n        \"Отсутствующие данные обозначай null.\",\n        \"В question сформулируй короткий вопрос для уточнения недостающей информации.\",\n        \"Если уточнения не нужны, question = null.\",\n        \"Телефон не является обязательным.\"\n      ].join(\"\\n\")\n    },\n    {\n      role: \"user\",\n      content: JSON.stringify({\n        previous_session:\n          $('Load Session').first().json.status === \"collecting\"\n          ? (() => { const s = $('Load Session').first().json; return {name:s.name,phone:s.phone,service:s.service,budget:s.budget,deadline:s.deadline,history:JSON.parse(s.history || '[]').filter(x=>x.role !== '_checkpoint')}; })()\n          : null,\n        current_message:\n          $('Webhook').first().json.body.message.text\n      })\n    }\n  ],\n  response_format: {\n    type: \"json_object\"\n  },\n  temperature: 0.1\n}) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        896,
+        -160
+      ],
+      "id": "f4525f34-bfd6-449c-8520-5e797da67596",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "jsCode": "const response = $input.first().json;\nif (response.action === 'skip') return [{json:{is_lead:false,already_done:true}}];\nif (response.action === 'resume') return [{json:response.lead}];\nconst telegram = $('Webhook').first().json.body;\nconst message = telegram.message;\n\nconst saved = $('Load Session').first().json;\nconst previous = saved.status === \"collecting\" ? saved : {};\n\nconst content = response.choices?.[0]?.message?.content;\n\nif (!content) {\n  throw new Error(\"Пустой ответ нейросети\");\n}\n\nconst lead = JSON.parse(\n  content.trim()\n    .replace(/^```(?:json)?\\s*/i, \"\")\n    .replace(/\\s*```$/, \"\")\n);\n\nif (typeof lead.is_lead !== \"boolean\") {\n  throw new Error(\"Некорректный ответ нейросети\");\n}\n\nlet history = [];\n\ntry {\n  history = JSON.parse(previous.history || \"[]\");\n  if (!Array.isArray(history)) history = [];\n  history = history.filter(x => x.role !== \"_checkpoint\");\n} catch {\n  history = [];\n}\n\nconst updateId = telegram.update_id ?? message.message_id;\n\nif (!history.some(item => item.update_id === updateId)) {\n  history.push({\n    role: \"user\",\n    text: message.text,\n    update_id: updateId\n  });\n}\n\nfunction merge(value, old) {\n  if (value === null || value === undefined || value === \"\") {\n    return old ?? null;\n  }\n  return value;\n}\n\nconst name = merge(lead.name, previous.name);\nconst phone = merge(lead.phone, previous.phone);\nconst service = merge(lead.service, previous.service);\nconst deadline = merge(lead.deadline, previous.deadline);\n\nconst rawBudget = merge(lead.budget, previous.budget);\n\nconst budget = rawBudget !== null &&\n  rawBudget !== \"\" &&\n  Number.isFinite(Number(rawBudget)) &&\n  Number(rawBudget) >= 0\n    ? Number(rawBudget)\n    : null;\n\nconst missing = [];\n\nif (!service) missing.push(\"услуга\");\nif (budget === null) missing.push(\"бюджет\");\nif (!deadline) missing.push(\"срок\");\n\nconst ready = lead.is_lead && missing.length === 0;\n\nlet question = null;\n\nif (lead.is_lead && !ready) {\n  if (!service) {\n    question = \"Подскажите, какая услуга вам необходима?\";\n  } else if (budget === null && !deadline) {\n    question = \"Какой у вас бюджет и желаемые сроки?\";\n  } else if (budget === null) {\n    question = \"Подскажите ваш примерный бюджет в рублях.\";\n  } else if (!deadline) {\n    question = \"В какие сроки необходимо выполнить работу?\";\n  }\n}\n\nif (question && !(history.at(-1)?.role === \"assistant\" && history.at(-1)?.text === question)) {\n  history.push({\n    role: \"assistant\",\n    text: question\n  });\n}\n\nhistory = history.slice(-20);\n\nconst leadId = previous.lead_id || `TG-${updateId}`;\n\nconst result = {\n    id: leadId,\n    lead_id: leadId,\n    date: new Date(message.date * 1000).toISOString(),\n    chat_id: message.chat.id,\n    is_lead: lead.is_lead,\n    ready: ready,\n    name: name ?? message.from?.first_name ?? null,\n    session_name: name,\n    phone: phone,\n    telegram: message.from?.username\n      ? `@${message.from.username}`\n      : String(message.chat.id),\n    service: service,\n    budget: budget,\n    deadline: deadline,\n    summary: lead.summary ?? null,\n    message: history\n      .filter(item => item.role === \"user\")\n      .map(item => item.text)\n      .join(\"\\n\"),\n    missing: missing,\n    question: question,\n    session_status: ready ? \"ready\" : \"collecting_pending\",\n    status: !lead.is_lead\n      ? \"Не заявка\"\n      : ready\n        ? \"Новая\"\n        : \"Сбор информации\",\n    source: \"Telegram\"\n  };\nresult.history = JSON.stringify([...history, {role:'_checkpoint',update_id:updateId,lead:{...result}}]);\nreturn [{json:result}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        0
+      ],
+      "id": "bd4b4d2f-d377-4ae2-939c-08ea6890c94c",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "301ad3b7-22bd-4198-8e16-0983b2c45cbe",
+              "leftValue": "={{ $json.is_lead }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1344,
+        0
+      ],
+      "id": "dfd3eca5-26a7-4e17-8f7b-2fac49597f58",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Лист1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "ID": "={{ $json.id }}",
+            "Дата": "={{ $json.date }}",
+            "Имя": "={{ $json.name }}",
+            "Телефон": "={{ $json.phone }}",
+            "Telegram": "={{ $json.telegram }}",
+            "Бюджет": "={{ $json.budget }}",
+            "Срок": "={{ $json.deadline }}",
+            "Сообщение": "={{ $json.message }}",
+            "Статус": "={{ $json.status }}",
+            "Услуга": "={{ $json.service }}"
+          },
+          "matchingColumns": [
+            "ID"
+          ],
+          "schema": [
+            {
+              "id": "ID",
+              "displayName": "ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Дата",
+              "displayName": "Дата",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Имя",
+              "displayName": "Имя",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Телефон",
+              "displayName": "Телефон",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Telegram",
+              "displayName": "Telegram",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Услуга",
+              "displayName": "Услуга",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Бюджет",
+              "displayName": "Бюджет",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Срок",
+              "displayName": "Срок",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Сообщение",
+              "displayName": "Сообщение",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Статус",
+              "displayName": "Статус",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2368,
+        -240
+      ],
+      "id": "b67eebda-0a86-4af5-9e6b-43cb17e0ea5e",
+      "name": "Append or update row in sheet"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1568,
+        560
+      ],
+      "id": "cc11d095-6ff6-4a62-bf0b-2ea66ae11e70",
+      "name": "No Operation, do nothing"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Code in JavaScript').first().json.chat_id }}",
+        "text": "={{ [\n  \"✅ Ваша заявка принята!\",\n  \"\",\n  \"Номер заявки: \" + $('Code in JavaScript').first().json.id,\n  \"Имя: \" + $('Code in JavaScript').first().json.name,\n  \"Услуга: \" + ($('Code in JavaScript').first().json.service ?? \"Не указана\"),\n  \"Бюджет: \" + ($('Code in JavaScript').first().json.budget ?? \"Не указан\"),\n  \"Срок: \" + ($('Code in JavaScript').first().json.deadline ?? \"Не указан\"),\n  \"\",\n  \"Спасибо за обращение! Менеджер свяжется с вами для уточнения деталей.\"\n].join(\"\\n\") }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        4384,
+        -240
+      ],
+      "id": "ecfe57c5-f5bf-42e5-b4f7-3bd96db43988",
+      "name": "Send a text message"
+    },
+    {
+      "parameters": {
+        "chatId": "REPLACE_WITH_MANAGER_CHAT_ID",
+        "text": "={{ [\n  \"🔔 НОВАЯ ЗАЯВКА\",\n  \"\",\n  \"Номер: \" + $('Code in JavaScript').first().json.id,\n  \"👤 Клиент: \" + $('Code in JavaScript').first().json.name,\n  \"📱 Telegram: \" + $('Code in JavaScript').first().json.telegram,\n  \"☎️ Телефон: \" + ($('Code in JavaScript').first().json.phone ?? \"Не указан\"),\n  \"📋 Услуга: \" + ($('Code in JavaScript').first().json.service ?? \"Не указана\"),\n  \"💰 Бюджет: \" + ($('Code in JavaScript').first().json.budget ?? \"Не указан\"),\n  \"📅 Срок: \" + ($('Code in JavaScript').first().json.deadline ?? \"Не указан\"),\n  \"\",\n  \"💬 Сообщение клиента:\",\n  $('Code in JavaScript').first().json.message,\n  \"\",\n  \"✅ Заявка сохранена в Google Sheets\",\n  \"Статус: ожидает обработки\"\n].join(\"\\n\") }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        4832,
+        -80
+      ],
+      "id": "db436c3b-4db3-4715-ad2d-357bfce93618",
+      "name": "Send a text message1"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEAD_SESSIONS_TABLE_ID",
+          "mode": "id"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "chat_id",
+              "keyValue": "={{ String($('Webhook').first().json.body.message.chat.id) }}"
+            }
+          ]
+        },
+        "limit": 1
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        224,
+        0
+      ],
+      "id": "f828f25a-504a-469f-ab6b-d4f518c64464",
+      "name": "Load Session",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEAD_SESSIONS_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "chat_id",
+              "keyValue": "={{ String($json.chat_id) }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "chat_id": "={{ String($json.chat_id) }}",
+            "lead_id": "={{ $json.lead_id }}",
+            "name": "={{ $json.session_name }}",
+            "phone": "={{ $json.phone }}",
+            "service": "={{ $json.service }}",
+            "budget": "={{ $json.budget }}",
+            "deadline": "={{ $json.deadline }}",
+            "history": "={{ $json.history }}",
+            "status": "={{ $json.session_status }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "chat_id",
+              "displayName": "chat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "phone",
+              "displayName": "phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "budget",
+              "displayName": "budget",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "deadline",
+              "displayName": "deadline",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "history",
+              "displayName": "history",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1568,
+        0
+      ],
+      "id": "9e880189-39df-47b7-9bbe-f707ae21e127",
+      "name": "Save Session"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{\n  json: $('Code in JavaScript').first().json\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        0
+      ],
+      "id": "0d0844f5-390a-4766-b9fb-5611b8b98ecf",
+      "name": "Restore Lead"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "4bce53b3-07c8-4ec6-b8da-28b2be85e558",
+              "leftValue": "={{ $json.ready }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1920,
+        160
+      ],
+      "id": "c8bad6d0-ba53-4173-b440-4cb760b54512",
+      "name": "Lead Ready"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.question }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2144,
+        240
+      ],
+      "id": "cf4524e4-e4d7-40a2-96c9-e0b22e5f4bf4",
+      "name": "Ask Question"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEAD_SESSIONS_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "chat_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.chat_id) }}"
+            },
+            {
+              "keyName": "lead_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.lead_id) }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "completed"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "chat_id",
+              "displayName": "chat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "phone",
+              "displayName": "phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "budget",
+              "displayName": "budget",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deadline",
+              "displayName": "deadline",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "history",
+              "displayName": "history",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        5056,
+        -80
+      ],
+      "id": "7f223359-43ad-4e59-90ed-7907947d63ed",
+      "name": "Complete Session"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals/batch/upsert",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ (() => {\n  const lead = $('Code in JavaScript').first().json;\n\n  const lookup = $('HubSpot Find Deal').first().json;\n  if (![200,404].includes(Number(lookup.statusCode))) throw new Error('HubSpot lookup failed: HTTP ' + lookup.statusCode);\n  if (Number(lookup.statusCode) === 200) {\n    const raw = lookup.body ?? lookup.data;\n    const body = typeof raw === 'string' ? JSON.parse(raw) : raw;\n    if (!body?.id) throw new Error('HubSpot lookup returned no ID');\n  }\n  return {\n    inputs: [{\n      id: String(lead.id),\n      idProperty: \"telegram_lead_id\",\n      properties: {\n        telegram_lead_id: String(lead.id),\n        dealname: \"[DEMO] \" + lead.service + \" — \" + lead.name,\n        ...(Number(lookup.statusCode) === 404 ? {pipeline: \"default\", dealstage: \"appointmentscheduled\"} : {}),\n        description: [\n          \"Заявка: \" + lead.id,\n          \"Клиент: \" + lead.name,\n          \"Telegram: \" + lead.telegram,\n          \"Телефон: \" + (lead.phone ?? \"Не указан\"),\n          \"Услуга: \" + lead.service,\n          \"Бюджет: \" + lead.budget + \" RUB\",\n          \"Срок: \" + lead.deadline,\n          \"\",\n          lead.message\n        ].join(\"\\n\")\n      }\n    }]\n  };\n})() }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3264,
+        -240
+      ],
+      "id": "167026ef-b068-49c3-aba6-fb4167ab074a",
+      "name": "HubSpot Create Deal"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ (() => {\n  const lead = $('Code in JavaScript').first().json;\n\n  return {\n    inputs: [{\n      id: String(lead.chat_id),\n      idProperty: \"telegram_chat_id\",\n      properties: {\n        telegram_chat_id: String(lead.chat_id),\n        firstname: lead.name || \"Telegram Client\",\n        ...(lead.phone ? { phone: String(lead.phone) } : {})\n      }\n    }]\n  };\n})() }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3488,
+        -240
+      ],
+      "id": "3af1d5d5-6cd9-45e1-8e9a-0eed6d9d3a46",
+      "name": "HubSpot Upsert Contact"
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ (() => {\n  const dealId = $('HubSpot Create Deal').first().json.results?.[0]?.id;\n  const contactId = $('HubSpot Upsert Contact').first().json.results?.[0]?.id;\n\n  if (!dealId || !contactId) {\n    throw new Error(\"Missing HubSpot record ID\");\n  }\n\n  return \"https://api.hubapi.com/crm/v4/objects/deals/\"\n    + dealId\n    + \"/associations/default/contacts/\"\n    + contactId;\n})() }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3712,
+        -240
+      ],
+      "id": "dc92ae69-3634-4800-a2b3-3ec393e2947d",
+      "name": "HubSpot Link Deal",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const update = $('Webhook').first().json.body;\nconst message = update.message;\nconst saved = $input.first().json;\nif (!message?.chat?.id || typeof message.text !== 'string' || !Number.isSafeInteger(update.update_id)) {\n  throw new Error('Invalid Telegram update');\n}\nlet history = [];\ntry { history = JSON.parse(saved.history || '[]'); } catch { throw new Error('Invalid saved session history'); }\nif (!Array.isArray(history)) throw new Error('Invalid saved session history');\nconst marker = history.find(x => x.role === '_checkpoint');\nconst same = marker?.update_id === update.update_id;\nif (same && ['collecting','completed'].includes(saved.status)) {\n  return [{json:{action:'skip'}}];\n}\nif (same && ['collecting_pending','ready','sheet_saved','crm_saved','client_sent'].includes(saved.status)) {\n  if (!marker.lead || marker.lead.lead_id !== saved.lead_id) throw new Error('Invalid checkpoint');\n  return [{json:{action:'resume',lead:{...marker.lead,history:JSON.stringify(history),session_status:saved.status}}}];\n}\nif (['collecting_pending','ready','sheet_saved','crm_saved','client_sent'].includes(saved.status)) {\n  throw new Error('Previous message still pending for this chat');\n}\n// Sessions created before this upgrade have no checkpoint. A completed legacy\n// session is safe to skip for the same update. A collecting one is replayed.\nif (!marker && saved.status === 'completed' && history.some(x=>x.role==='user' && x.update_id===update.update_id)) {\n  return [{json:{action:'skip'}}];\n}\nreturn [{json:{action:'new'}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ],
+      "id": "7320df2f-5144-48cf-9ca2-91e5d364180b",
+      "name": "Prepare Update"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "a85b008b-2884-485c-8e2f-9a8c9e372532",
+              "leftValue": "={{ $json.action === 'new' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        672,
+        0
+      ],
+      "id": "9af4e066-0660-474e-91b6-e1cc761d17ad",
+      "name": "Needs AI"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "8863ced6-eb84-4b37-91e8-be1854b317b1",
+              "leftValue": "={{ $('Restore Lead').first().json.session_status === 'ready' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        2144,
+        -80
+      ],
+      "id": "2357ee35-3d64-4b22-b316-fdb4a11d4bf0",
+      "name": "Need Sheets"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "f1c8f6df-d759-4d5d-af7e-b2494a6a71b8",
+              "leftValue": "={{ ['ready','sheet_saved'].includes($('Restore Lead').first().json.session_status) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        2816,
+        -80
+      ],
+      "id": "91620a67-9a4b-4cd3-832f-9bcf8bc085b3",
+      "name": "Need CRM"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "424c3b81-bb0e-448b-b39a-ee025dac8d2c",
+              "leftValue": "={{ ['ready','sheet_saved','crm_saved'].includes($('Restore Lead').first().json.session_status) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        4160,
+        -80
+      ],
+      "id": "096a1a8d-db91-4ad4-aa56-f69178d5f2ab",
+      "name": "Need Client Notice"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEAD_SESSIONS_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "chat_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.chat_id) }}"
+            },
+            {
+              "keyName": "lead_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.lead_id) }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "sheet_saved"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "chat_id",
+              "displayName": "chat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "phone",
+              "displayName": "phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "budget",
+              "displayName": "budget",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deadline",
+              "displayName": "deadline",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "history",
+              "displayName": "history",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2592,
+        -240
+      ],
+      "id": "87e572fe-ee33-4904-b7ca-c37e4ff9448d",
+      "name": "Mark Sheets Saved"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEAD_SESSIONS_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "chat_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.chat_id) }}"
+            },
+            {
+              "keyName": "lead_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.lead_id) }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "crm_saved"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "chat_id",
+              "displayName": "chat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "phone",
+              "displayName": "phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "budget",
+              "displayName": "budget",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deadline",
+              "displayName": "deadline",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "history",
+              "displayName": "history",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3936,
+        -240
+      ],
+      "id": "bb771826-89e4-44ad-9fd8-22ada20e10aa",
+      "name": "Mark CRM Saved"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEAD_SESSIONS_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "chat_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.chat_id) }}"
+            },
+            {
+              "keyName": "lead_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.lead_id) }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "client_sent"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "chat_id",
+              "displayName": "chat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "phone",
+              "displayName": "phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "budget",
+              "displayName": "budget",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deadline",
+              "displayName": "deadline",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "history",
+              "displayName": "history",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        4608,
+        -240
+      ],
+      "id": "0796b46f-17f5-4155-a9c4-b0725741a2b2",
+      "name": "Mark Client Notified"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEAD_SESSIONS_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "chat_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.chat_id) }}"
+            },
+            {
+              "keyName": "lead_id",
+              "keyValue": "={{ String($('Code in JavaScript').first().json.lead_id) }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "collecting"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "chat_id",
+              "displayName": "chat_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "phone",
+              "displayName": "phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "budget",
+              "displayName": "budget",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deadline",
+              "displayName": "deadline",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "history",
+              "displayName": "history",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2368,
+        240
+      ],
+      "id": "e12fdb71-95af-4c9f-aa8a-50c73c3c79ad",
+      "name": "Mark Question Sent"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://api.hubapi.com/crm/v3/objects/deals/' + encodeURIComponent(String($('Code in JavaScript').first().json.id)) + '?idProperty=telegram_lead_id&properties=pipeline,dealstage' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text",
+              "outputPropertyName": "body"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3040,
+        -240
+      ],
+      "id": "ff1940d6-de1d-4e4b-9b19-247bd5ec5d82",
+      "name": "HubSpot Find Deal"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{json:{ok:true,update_id:$('Webhook').first().json.body.update_id}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5280,
+        160
+      ],
+      "id": "9fb27945-8d51-4bce-8430-1cdba9d8a089",
+      "name": "Ack Update"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Load Session",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "Save Session",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Operation, do nothing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append or update row in sheet": {
+      "main": [
+        [
+          {
+            "node": "Mark Sheets Saved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a text message": {
+      "main": [
+        [
+          {
+            "node": "Mark Client Notified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Session": {
+      "main": [
+        [
+          {
+            "node": "Prepare Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Session": {
+      "main": [
+        [
+          {
+            "node": "Restore Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Lead": {
+      "main": [
+        [
+          {
+            "node": "Lead Ready",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lead Ready": {
+      "main": [
+        [
+          {
+            "node": "Need Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask Question",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a text message1": {
+      "main": [
+        [
+          {
+            "node": "Complete Session",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Create Deal": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Upsert Contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Upsert Contact": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Link Deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Link Deal": {
+      "main": [
+        [
+          {
+            "node": "Mark CRM Saved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Update": {
+      "main": [
+        [
+          {
+            "node": "Needs AI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs AI": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Need Sheets": {
+      "main": [
+        [
+          {
+            "node": "Append or update row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Need CRM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Sheets Saved": {
+      "main": [
+        [
+          {
+            "node": "Need CRM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Need CRM": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Find Deal",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Need Client Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Find Deal": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Create Deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark CRM Saved": {
+      "main": [
+        [
+          {
+            "node": "Need Client Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Need Client Notice": {
+      "main": [
+        [
+          {
+            "node": "Send a text message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send a text message1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Client Notified": {
+      "main": [
+        [
+          {
+            "node": "Send a text message1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask Question": {
+      "main": [
+        [
+          {
+            "node": "Mark Question Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Question Sent": {
+      "main": [
+        [
+          {
+            "node": "Ack Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Complete Session": {
+      "main": [
+        [
+          {
+            "node": "Ack Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No Operation, do nothing": {
+      "main": [
+        [
+          {
+            "node": "Ack Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  }
+}
